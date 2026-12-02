@@ -1,0 +1,44 @@
+from __future__ import annotations
+
+import streamlit as st
+
+from app import get_connection
+from rules import apply_rules, delete_supplier_rule, save_supplier_rule
+
+st.title("Link Suppliers & Rules")
+connection = get_connection()
+accounts = connection.execute("SELECT id, name FROM accounts ORDER BY display_order").fetchall()
+account_options = {row["name"]: row["id"] for row in accounts}
+unallocated = connection.execute("SELECT raw_supplier, COUNT(*) AS count FROM transactions WHERE account_id IS NULL AND is_ignored = 0 GROUP BY raw_supplier ORDER BY raw_supplier").fetchall()
+st.subheader("Unallocated suppliers")
+if not unallocated:
+    st.success("Everything is currently allocated or ignored.")
+for index, supplier_row in enumerate(unallocated):
+    supplier = supplier_row["raw_supplier"]
+    with st.form(f"supplier_rule_{index}"):
+        left, middle, right = st.columns([2, 1, 2])
+        left.write(f"**{supplier}** ({supplier_row['count']} transactions)")
+        action = middle.selectbox("Action", ["ALLOCATE", "IGNORE"], key=f"action_{index}")
+        selected = right.selectbox("Main account", ["— IGNORE —", *account_options], key=f"account_{index}", disabled=action == "IGNORE")
+        if st.form_submit_button("Save & Apply"):
+            account_id = None if action == "IGNORE" else account_options[selected]
+            save_supplier_rule(connection, supplier, "EXACT", action, account_id)
+            summary = apply_rules(connection)
+            st.success(f"Saved rule. {summary.allocated} allocated and {summary.ignored} ignored.")
+
+st.divider()
+st.subheader("Existing rules")
+rules = connection.execute("SELECT r.id, r.pattern, r.match_type, r.action, a.name AS account_name FROM supplier_rules r LEFT JOIN accounts a ON a.id = r.account_id ORDER BY r.pattern").fetchall()
+for rule in rules:
+    cols = st.columns([2, 1, 1, 2, 1])
+    cols[0].write(rule["pattern"])
+    cols[1].write(rule["match_type"])
+    cols[2].write(rule["action"])
+    cols[3].write(rule["account_name"] or "—")
+    if cols[4].button("Delete", key=f"delete_rule_{rule['id']}"):
+        delete_supplier_rule(connection, rule["id"])
+        st.rerun()
+if st.button("Re-run Rules"):
+    summary = apply_rules(connection)
+    st.success(f"Re-run complete: {summary.allocated} allocated, {summary.ignored} ignored.")
+connection.close()
