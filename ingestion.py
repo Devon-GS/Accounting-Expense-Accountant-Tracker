@@ -6,14 +6,14 @@ import hashlib
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import BinaryIO
 
 from openpyxl import load_workbook
 
-from db import insert_or_update_transaction
+from db import get_ofx_import_whitelist, insert_or_update_transaction
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,50 @@ def money_to_cents(value: object) -> int:
     """Convert a numeric Rand value to cents without binary floating-point math."""
     amount = Decimal(str(value).replace(",", "").strip())
     return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _normalize_ofx_transaction_name(value: object) -> str:
+    """Normalize OFX names for case-insensitive, whitespace-safe matching."""
+    return " ".join(str(value or "").split()).casefold()
+
+
+def match_ofx_transaction_name(
+    transaction_name: object, configured_names: list[str]
+) -> str | None:
+    """Return the most specific whitelist name matching an OFX description.
+
+    Whitelist entries match either the complete normalized description or its
+    leading words. Prefix matching requires a delimiter boundary, so ``MTN``
+    does not match ``MTNMobile`` but does match ``MTN SP`` or ``MTN_SP``.
+    Whitespace, ``_``, ``-`` and ``/`` are accepted delimiters. When more than
+    one entry matches, exact matches win and the longest prefix wins (for
+    example, ``MTN SP`` beats ``MTN``).
+    """
+    description = _normalize_ofx_transaction_name(transaction_name)
+    if not description:
+        return None
+
+    normalized_names = [
+        (name, _normalize_ofx_transaction_name(name))
+        for name in configured_names
+        if _normalize_ofx_transaction_name(name)
+    ]
+    exact_matches = [name for name, normalized in normalized_names if normalized == description]
+    if exact_matches:
+        return max(exact_matches, key=lambda name: len(_normalize_ofx_transaction_name(name)))
+
+    prefix_matches = [
+        name
+        for name, normalized in normalized_names
+        if description.startswith(normalized)
+        and (
+            len(description) == len(normalized)
+            or description[len(normalized)] in " _-/"
+        )
+    ]
+    if not prefix_matches:
+        return None
+    return max(prefix_matches, key=lambda name: len(_normalize_ofx_transaction_name(name)))
 
 
 def _parse_month_year(value: object) -> tuple[int, int]:
@@ -132,7 +176,13 @@ def import_till(
 
 
 def import_ofx(connection: sqlite3.Connection, source: str | Path | BinaryIO) -> ImportSummary:
-    """Import OFX transactions using FITID-based deduplication."""
+    """Import OFX expenses using FITID-based deduplication.
+
+    OFX bank debits are represented by negative ``TRNAMT`` values.  Credits
+    (income/refunds) and zero-value entries are deliberately excluded because
+    this importer feeds the expense ledger.  Imported expenses are stored as
+    positive cents, matching Till and manual expense entries.
+    """
     try:
         from ofxparse import OfxParser
     except ImportError as exc:  # pragma: no cover - dependency is declared in requirements.txt
@@ -140,6 +190,7 @@ def import_ofx(connection: sqlite3.Connection, source: str | Path | BinaryIO) ->
     if hasattr(source, "seek"):
         source.seek(0)
     ofx = OfxParser.parse(source)
+    whitelist = get_ofx_import_whitelist(connection)
     summary = ImportSummary()
     for account in ofx.accounts:
         account_key = str(getattr(account, "account_id", ""))
@@ -147,15 +198,23 @@ def import_ofx(connection: sqlite3.Connection, source: str | Path | BinaryIO) ->
             fitid = str(getattr(tx, "id", ""))
             if not fitid:
                 continue
+            amount_cents = money_to_cents(tx.amount)
+            if amount_cents >= 0:
+                continue
+            transaction_name = str(
+                getattr(tx, "payee", "") or getattr(tx, "name", "") or ""
+            ).strip()
+            if match_ofx_transaction_name(transaction_name, whitelist) is None:
+                continue
             tx_hash = hashlib.sha256(f"OFX|{account_key}|{fitid}".encode()).hexdigest()
             tx_date = tx.date.date() if hasattr(tx.date, "date") else tx.date
             values = {
                 "tx_hash": tx_hash,
                 "tx_date": tx_date.isoformat(),
                 "source": "OFX",
-                "raw_supplier": str(getattr(tx, "payee", "") or "").strip(),
+                "raw_supplier": transaction_name,
                 "memo": str(getattr(tx, "memo", "") or "").strip(),
-                "amount_cents": money_to_cents(tx.amount),
+                "amount_cents": abs(amount_cents),
                 "account_id": None,
                 "is_ignored": 0,
                 "rule_id": None,
@@ -196,6 +255,8 @@ def add_manual_transaction(
 
 
 def _month_label(value: object) -> str | None:
+    if isinstance(value, (datetime, date)):
+        return f"{value.year:04d}-{value.month:02d}"
     text = str(value or "").strip().lstrip("'")
     match = re.search(r"([A-Za-z]{3,9})[\s/-]+([0-9]{2,4})", text)
     if not match:
@@ -212,14 +273,54 @@ def _month_label(value: object) -> str | None:
     return f"{year:04d}-{month:02d}"
 
 
+def _accountant_month_columns(sheet) -> tuple[int | None, dict[int, str]]:
+    """Find the management-account month header row and its month columns."""
+    for row_index, row in enumerate(
+        sheet.iter_rows(min_row=1, max_row=15, values_only=True), start=1
+    ):
+        found = {
+            index: month
+            for index, value in enumerate(row)
+            if (month := _month_label(value))
+        }
+        if found:
+            return row_index, found
+    return None, {}
+
+
+def accountant_workbook_options(
+    source: str | Path | BinaryIO,
+) -> dict[str, list[str]]:
+    """Return each management-account sheet and its available month columns."""
+    if hasattr(source, "seek"):
+        source.seek(0)
+    workbook = load_workbook(source, data_only=True, read_only=True)
+    try:
+        options: dict[str, list[str]] = {}
+        for sheet in workbook.worksheets:
+            _, month_columns = _accountant_month_columns(sheet)
+            if month_columns:
+                options[sheet.title] = list(dict.fromkeys(month_columns.values()))
+        return options
+    finally:
+        workbook.close()
+
+
 def import_accountant_workbook(
-    connection: sqlite3.Connection, source: str | Path | BinaryIO
+    connection: sqlite3.Connection,
+    source: str | Path | BinaryIO,
+    sheet_name: str,
+    month: str,
 ) -> int:
-    """Import a conventional account-by-month management workbook.
+    """Import one month column from one account-by-month workbook sheet.
 
     The parser finds a row containing month headings, then matches account
-    names exactly in the first three columns beneath that heading.
+    names exactly in the first three columns beneath that heading. ``month``
+    must be the normalized ``YYYY-MM`` value returned by
+    :func:`accountant_workbook_options`.
     """
+    if hasattr(source, "seek"):
+        source.seek(0)
     workbook = load_workbook(source, data_only=True, read_only=True)
     account_rows = {
         row["name"]: row["id"]
@@ -227,38 +328,35 @@ def import_accountant_workbook(
     }
     imported = 0
     try:
-        for sheet in workbook.worksheets:
-            header_row = None
-            month_columns: dict[int, str] = {}
-            for row_index, row in enumerate(sheet.iter_rows(min_row=1, max_row=15, values_only=True), start=1):
-                found = {index: month for index, value in enumerate(row) if (month := _month_label(value))}
-                if len(found) >= 2:
-                    header_row, month_columns = row_index, found
-                    break
-            if header_row is None:
+        if sheet_name not in workbook.sheetnames:
+            raise ValueError(f"Unknown management-account sheet: {sheet_name}")
+        sheet = workbook[sheet_name]
+        header_row, month_columns = _accountant_month_columns(sheet)
+        matching_columns = [column for column, value in month_columns.items() if value == month]
+        if header_row is None or not matching_columns:
+            raise ValueError(f"Month {month} was not found on sheet {sheet_name}")
+        month_column = matching_columns[0]
+        for row in sheet.iter_rows(min_row=header_row + 1, values_only=True):
+            account_name = next(
+                (str(value).strip() for value in row[:3] if str(value or "").strip() in account_rows),
+                None,
+            )
+            if account_name is None:
                 continue
-            for row in sheet.iter_rows(min_row=header_row + 1, values_only=True):
-                account_name = next(
-                    (str(value).strip() for value in row[:3] if str(value or "").strip() in account_rows),
-                    None,
-                )
-                if account_name is None:
-                    continue
-                for column, month in month_columns.items():
-                    value = row[column] if column < len(row) else None
-                    if value in (None, ""):
-                        continue
-                    try:
-                        cents = money_to_cents(value)
-                    except (ArithmeticError, ValueError):
-                        continue
-                    connection.execute(
-                        """INSERT INTO accountant_figures(account_id, month, amount_cents)
-                           VALUES (?, ?, ?)
-                           ON CONFLICT(account_id, month) DO UPDATE SET amount_cents = excluded.amount_cents""",
-                        (account_rows[account_name], month, cents),
-                    )
-                    imported += 1
+            value = row[month_column] if month_column < len(row) else None
+            if value in (None, ""):
+                continue
+            try:
+                cents = money_to_cents(value)
+            except (ArithmeticError, ValueError):
+                continue
+            connection.execute(
+                """INSERT INTO accountant_figures(account_id, month, amount_cents)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(account_id, month) DO UPDATE SET amount_cents = excluded.amount_cents""",
+                (account_rows[account_name], month, cents),
+            )
+            imported += 1
     finally:
         workbook.close()
     connection.commit()

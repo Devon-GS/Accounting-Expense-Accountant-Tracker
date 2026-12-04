@@ -6,7 +6,14 @@ import streamlit as st
 from openpyxl import load_workbook
 
 from app import get_connection
-from ingestion import add_manual_transaction, import_accountant_workbook, import_ofx, import_till, money_to_cents
+from ingestion import (
+    accountant_workbook_options,
+    add_manual_transaction,
+    import_accountant_workbook,
+    import_ofx,
+    import_till,
+    money_to_cents,
+)
 from rules import apply_rules
 
 st.title("Import Data")
@@ -33,10 +40,23 @@ if ofx_file is not None and st.button("Import bank statement"):
     st.success(f"Bank import: {summary.added} added, {summary.updated} updated, {summary.skipped} unchanged. Rules: {rule_summary.allocated} allocated, {rule_summary.ignored} ignored.")
 
 management_file = st.file_uploader("Accountant Management accounts (.xlsx)", type=["xlsx"], key="management_file")
-if management_file is not None and st.button("Import accountant figures"):
+if management_file is not None:
     management_file.seek(0)
-    imported = import_accountant_workbook(connection, management_file)
-    st.success(f"Imported or updated {imported} accountant account-month figures.")
+    management_options = accountant_workbook_options(management_file)
+    if not management_options:
+        st.warning("No sheet with a recognizable month column was found in this workbook.")
+    else:
+        management_sheet = st.selectbox("Management-account sheet", list(management_options), key="management_sheet")
+        management_month = st.selectbox(
+            "Management-account month",
+            management_options[management_sheet],
+            key="management_month",
+            format_func=lambda value: date.fromisoformat(f"{value}-01").strftime("%B %Y"),
+        )
+        if st.button("Import accountant figures", key="import_accountant_figures", type="primary"):
+            management_file.seek(0)
+            imported = import_accountant_workbook(connection, management_file, management_sheet, management_month)
+            st.success(f"Imported or updated {imported} accountant figures for {management_month}.")
 
 st.divider()
 st.subheader("Manual entry")

@@ -1,11 +1,21 @@
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal
 from io import BytesIO
 import hashlib
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from openpyxl import Workbook
 
-from ingestion import parse_till_workbook
+from db import open_database, save_ofx_import_whitelist
+from ingestion import (
+    accountant_workbook_options,
+    import_accountant_workbook,
+    import_ofx,
+    match_ofx_transaction_name,
+    parse_till_workbook,
+)
 
 
 def till_workbook_bytes() -> BytesIO:
@@ -51,6 +61,164 @@ class TillParserTests(unittest.TestCase):
     def test_till_parser_skips_empty_and_zero_cells(self):
         transactions = parse_till_workbook(till_workbook_bytes(), "October 26 DAILY")
         self.assertEqual(len(transactions), 2)
+
+
+class OfxImportTests(unittest.TestCase):
+    def test_ofx_name_matching_supports_prefixes_and_normalized_whitespace(self):
+        self.assertEqual(
+            match_ofx_transaction_name("PHOENIX X261002349 RF1UZAK2", ["PHOENIX"]),
+            "PHOENIX",
+        )
+        self.assertEqual(
+            match_ofx_transaction_name("mtn   sp A5129099 0195775054", ["MTN SP"]),
+            "MTN SP",
+        )
+        self.assertEqual(
+            match_ofx_transaction_name(
+                "TDUPLESSIS_332759866_TDUPLESSI", ["TDUPLESSIS"]
+            ),
+            "TDUPLESSIS",
+        )
+        self.assertEqual(
+            match_ofx_transaction_name(
+                "TDUPLESSIS_998877665_TDUPLESSI", ["TDUPLESSIS"]
+            ),
+            "TDUPLESSIS",
+        )
+        self.assertEqual(
+            match_ofx_transaction_name("TDUPLESSIS-332759866/TDUPLESSI", ["TDUPLESSIS"]),
+            "TDUPLESSIS",
+        )
+        self.assertIsNone(
+            match_ofx_transaction_name("MTNMobile A5129099", ["MTN"])
+        )
+        self.assertIsNone(
+            match_ofx_transaction_name("TDUPLESSIS2_332759866", ["TDUPLESSIS"])
+        )
+        self.assertIsNone(
+            match_ofx_transaction_name("Phoenix", ["Shell"])
+        )
+
+    def test_ofx_name_matching_prefers_exact_then_longest_prefix(self):
+        self.assertEqual(
+            match_ofx_transaction_name("MTN SP", ["MTN", "MTN SP"]),
+            "MTN SP",
+        )
+        self.assertEqual(
+            match_ofx_transaction_name("MTN SP A5129099", ["M", "MTN", "MTN SP"]),
+            "MTN SP",
+        )
+
+    def test_import_ofx_only_imports_debits_as_positive_expenses(self):
+        transactions = [
+            SimpleNamespace(
+                id="expense-1",
+                date=date(2026, 10, 1),
+                amount=Decimal("-123.45"),
+                payee="Coffee Shop",
+                memo="Card purchase",
+            ),
+            SimpleNamespace(
+                id="credit-1",
+                date=date(2026, 10, 2),
+                amount=Decimal("500.00"),
+                payee="Customer refund",
+                memo="Credit",
+            ),
+            SimpleNamespace(
+                id="other-expense-1",
+                date=date(2026, 10, 2),
+                amount=Decimal("-50.00"),
+                payee="Unlisted Supplier",
+                memo="Should not be imported",
+            ),
+            SimpleNamespace(
+                id="zero-1",
+                date=date(2026, 10, 3),
+                amount=Decimal("0.00"),
+                payee="Zero value",
+                memo="",
+            ),
+        ]
+        parsed_ofx = SimpleNamespace(
+            accounts=[
+                SimpleNamespace(
+                    account_id="1234",
+                    statement=SimpleNamespace(transactions=transactions),
+                )
+            ]
+        )
+        connection = open_database(":memory:")
+        try:
+            save_ofx_import_whitelist(connection, ["Coffee Shop"])
+            with patch("ofxparse.OfxParser.parse", return_value=parsed_ofx):
+                summary = import_ofx(connection, BytesIO(b"not parsed in this test"))
+
+            self.assertEqual(summary.added, 1)
+            self.assertEqual(summary.processed, 1)
+            row = connection.execute(
+                "SELECT tx_date, raw_supplier, amount_cents FROM transactions"
+            ).fetchone()
+            self.assertEqual(
+                (row["tx_date"], row["raw_supplier"], row["amount_cents"]),
+                ("2026-10-01", "Coffee Shop", 12345),
+            )
+        finally:
+            connection.close()
+
+
+class AccountantWorkbookImportTests(unittest.TestCase):
+    def management_workbook_bytes(self) -> BytesIO:
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Income Statement"
+        sheet["B2"] = datetime(2026, 1, 1)
+        sheet["C2"] = datetime(2026, 2, 1)
+        sheet["A3"] = "Accounting fees"
+        sheet["B3"] = 100
+        sheet["C3"] = 200
+        sheet["A4"] = "Rent paid"
+        sheet["B4"] = 300
+        sheet["C4"] = 400
+        result = BytesIO()
+        workbook.save(result)
+        result.seek(0)
+        return result
+
+    def test_options_expose_sheets_and_normalized_months(self):
+        options = accountant_workbook_options(self.management_workbook_bytes())
+
+        self.assertEqual(
+            options,
+            {"Income Statement": ["2026-01", "2026-02"]},
+        )
+
+    def test_import_uses_only_selected_sheet_and_month_column(self):
+        connection = open_database(":memory:")
+        try:
+            imported = import_accountant_workbook(
+                connection,
+                self.management_workbook_bytes(),
+                "Income Statement",
+                "2026-02",
+            )
+
+            self.assertEqual(imported, 2)
+            rows = connection.execute(
+                """SELECT a.name, f.month, f.amount_cents
+                   FROM accountant_figures f
+                   JOIN accounts a ON a.id = f.account_id
+                   ORDER BY a.name"""
+            ).fetchall()
+            self.assertEqual(
+                [(row["name"], row["month"], row["amount_cents"]) for row in rows],
+                [
+                    ("Accounting fees", "2026-02", 20000),
+                    ("Rent paid", "2026-02", 40000),
+                ],
+            )
+        finally:
+            connection.close()
 
 
 if __name__ == "__main__":

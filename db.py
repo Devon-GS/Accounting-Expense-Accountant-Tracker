@@ -80,6 +80,10 @@ CREATE TABLE IF NOT EXISTS accountant_figures (
     amount_cents INTEGER NOT NULL,
     UNIQUE(account_id, month)
 );
+CREATE TABLE IF NOT EXISTS ofx_import_whitelist (
+    id INTEGER PRIMARY KEY,
+    transaction_name TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
 CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(tx_date);
 CREATE INDEX IF NOT EXISTS idx_transactions_account ON transactions(account_id);
 """
@@ -124,6 +128,39 @@ def account_map(connection: sqlite3.Connection) -> dict[str, int]:
         row["name"]: row["id"]
         for row in connection.execute("SELECT id, name FROM accounts ORDER BY display_order")
     }
+
+
+def get_ofx_import_whitelist(connection: sqlite3.Connection) -> list[str]:
+    """Return configured OFX transaction names in display order."""
+    return [
+        row["transaction_name"]
+        for row in connection.execute(
+            "SELECT transaction_name FROM ofx_import_whitelist ORDER BY transaction_name COLLATE NOCASE"
+        )
+    ]
+
+
+def save_ofx_import_whitelist(
+    connection: sqlite3.Connection, transaction_names: list[str]
+) -> list[str]:
+    """Replace the OFX whitelist with cleaned, case-insensitively unique names."""
+    cleaned_names: list[str] = []
+    seen: set[str] = set()
+    for name in transaction_names:
+        cleaned = name.strip()
+        key = cleaned.casefold()
+        if not cleaned or key in seen:
+            continue
+        seen.add(key)
+        cleaned_names.append(cleaned)
+
+    connection.execute("DELETE FROM ofx_import_whitelist")
+    connection.executemany(
+        "INSERT INTO ofx_import_whitelist(transaction_name) VALUES (?)",
+        [(name,) for name in cleaned_names],
+    )
+    connection.commit()
+    return cleaned_names
 
 
 def insert_or_update_transaction(
