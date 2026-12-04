@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     id INTEGER PRIMARY KEY,
     tx_hash TEXT NOT NULL UNIQUE,
     tx_date TEXT NOT NULL,
-    source TEXT NOT NULL CHECK (source IN ('TILL', 'OFX', 'MANUAL')),
+    source TEXT NOT NULL CHECK (source IN ('TILL', 'OFX', 'CREDIT_CARD', 'MANUAL')),
     raw_supplier TEXT NOT NULL,
     memo TEXT NOT NULL DEFAULT '',
     amount_cents INTEGER NOT NULL,
@@ -100,6 +100,40 @@ def connect(path: str | Path = DB_PATH) -> sqlite3.Connection:
 def initialize_database(connection: sqlite3.Connection) -> None:
     """Create tables and seed the exact accountant account list."""
     connection.executescript(SCHEMA)
+    transaction_schema = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transactions'"
+    ).fetchone()[0]
+    if "'CREDIT_CARD'" not in transaction_schema:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute("DROP INDEX IF EXISTS idx_transactions_date")
+        connection.execute("DROP INDEX IF EXISTS idx_transactions_account")
+        connection.execute("ALTER TABLE transactions RENAME TO transactions_legacy")
+        connection.execute(
+            """CREATE TABLE transactions (
+                id INTEGER PRIMARY KEY,
+                tx_hash TEXT NOT NULL UNIQUE,
+                tx_date TEXT NOT NULL,
+                source TEXT NOT NULL CHECK (source IN ('TILL', 'OFX', 'CREDIT_CARD', 'MANUAL')),
+                raw_supplier TEXT NOT NULL,
+                memo TEXT NOT NULL DEFAULT '',
+                amount_cents INTEGER NOT NULL,
+                account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                is_ignored INTEGER NOT NULL DEFAULT 0 CHECK (is_ignored IN (0, 1)),
+                rule_id INTEGER REFERENCES supplier_rules(id) ON DELETE SET NULL
+            )"""
+        )
+        connection.execute(
+            """INSERT INTO transactions
+               (id, tx_hash, tx_date, source, raw_supplier, memo, amount_cents,
+                account_id, is_ignored, rule_id)
+               SELECT id, tx_hash, tx_date, source, raw_supplier, memo, amount_cents,
+                      account_id, is_ignored, rule_id
+               FROM transactions_legacy"""
+        )
+        connection.execute("DROP TABLE transactions_legacy")
+        connection.execute("CREATE INDEX idx_transactions_date ON transactions(tx_date)")
+        connection.execute("CREATE INDEX idx_transactions_account ON transactions(account_id)")
+        connection.execute("PRAGMA foreign_keys = ON")
     rows = [(name, "EXPENSE", index) for index, name in enumerate(EXPENSE_ACCOUNTS)]
     offset = len(rows)
     rows.extend(

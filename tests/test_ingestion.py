@@ -12,7 +12,9 @@ from db import open_database, save_ofx_import_whitelist
 from ingestion import (
     accountant_workbook_options,
     import_accountant_workbook,
+    import_credit_card,
     import_ofx,
+    parse_credit_card_csv,
     match_ofx_transaction_name,
     parse_till_workbook,
 )
@@ -162,6 +164,48 @@ class OfxImportTests(unittest.TestCase):
             self.assertEqual(
                 (row["tx_date"], row["raw_supplier"], row["amount_cents"]),
                 ("2026-10-01", "Coffee Shop", 12345),
+            )
+        finally:
+            connection.close()
+
+
+class CreditCardImportTests(unittest.TestCase):
+    def credit_card_csv(self) -> BytesIO:
+        return BytesIO(
+            b"Account number: ,123456,,,,,\n"
+            b"Account description: ,Business card,,,,,\n"
+            b",,,,,,\n"
+            b"Purchase date,Process date,Reference number,Description:,Amount,VAT #,Addendum Data\n"
+            b"09/05/2026 12:00,09/07/2026 12:00,REF-1,Office Depot,\"1,234.56\",,Stationery\n"
+            b"9/15/2026 12:00:00 PM,9/16/2026 12:00:00 PM,REF-2,Travel Shop,(50.00),,\n"
+        )
+
+    def test_credit_card_parser_reads_metadata_header_and_amounts(self):
+        transactions = parse_credit_card_csv(self.credit_card_csv())
+
+        self.assertEqual(
+            [(item.tx_date, item.raw_supplier, item.amount_cents, item.memo) for item in transactions],
+            [
+                (date(2026, 9, 5), "Office Depot", 123456, "Stationery"),
+                (date(2026, 9, 15), "Travel Shop", 5000, ""),
+            ],
+        )
+
+    def test_credit_card_import_upserts_with_dedicated_source(self):
+        connection = open_database(":memory:")
+        try:
+            summary = import_credit_card(connection, self.credit_card_csv())
+            self.assertEqual(summary.added, 2)
+            self.assertEqual(summary.processed, 2)
+            rows = connection.execute(
+                "SELECT source, raw_supplier, amount_cents FROM transactions ORDER BY id"
+            ).fetchall()
+            self.assertEqual(
+                [(row["source"], row["raw_supplier"], row["amount_cents"]) for row in rows],
+                [
+                    ("CREDIT_CARD", "Office Depot", 123456),
+                    ("CREDIT_CARD", "Travel Shop", 5000),
+                ],
             )
         finally:
             connection.close()

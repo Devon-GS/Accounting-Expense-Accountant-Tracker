@@ -9,7 +9,7 @@ st.title("Transaction Ledger")
 connection = get_connection()
 months = [row[0] for row in connection.execute("SELECT DISTINCT substr(tx_date, 1, 7) FROM transactions ORDER BY 1 DESC")]
 month = st.selectbox("Month", ["All months", *months])
-source = st.selectbox("Source", ["All sources", "TILL", "OFX", "MANUAL"])
+source = st.selectbox("Source", ["All sources", "TILL", "OFX", "CREDIT_CARD", "MANUAL"])
 status = st.selectbox("Status", ["All statuses", "Unallocated", "Allocated", "Ignored"])
 conditions, params = [], []
 if month != "All months":
