@@ -47,10 +47,19 @@ def apply_rules(connection: sqlite3.Connection) -> RuleSummary:
             )
             summary.ignored += 1
         elif rule["account_id"] is not None:
-            connection.execute(
-                "UPDATE transactions SET account_id = ?, rule_id = ? WHERE id = ?",
-                (rule["account_id"], rule["id"], transaction["id"]),
-            )
+            if rule["is_zero_rated"]:
+                connection.execute(
+                    """UPDATE transactions
+                       SET account_id = ?, rule_id = ?, vat_rate = 0.0,
+                           vat_overridden = 1
+                       WHERE id = ?""",
+                    (rule["account_id"], rule["id"], transaction["id"]),
+                )
+            else:
+                connection.execute(
+                    "UPDATE transactions SET account_id = ?, rule_id = ? WHERE id = ?",
+                    (rule["account_id"], rule["id"], transaction["id"]),
+                )
             summary.allocated += 1
     connection.commit()
     return summary
@@ -62,6 +71,7 @@ def save_supplier_rule(
     match_type: str,
     action: str,
     account_id: int | None,
+    is_zero_rated: bool = False,
 ) -> int:
     """Create or replace a rule and immediately apply it."""
     pattern = pattern.strip()
@@ -69,13 +79,15 @@ def save_supplier_rule(
         raise ValueError("Rule pattern cannot be blank")
     if action == "IGNORE":
         account_id = None
+        is_zero_rated = False
     connection.execute(
-        """INSERT INTO supplier_rules(pattern, match_type, action, account_id)
-           VALUES (?, ?, ?, ?)
+        """INSERT INTO supplier_rules(pattern, match_type, action, account_id, is_zero_rated)
+           VALUES (?, ?, ?, ?, ?)
            ON CONFLICT(pattern) DO UPDATE SET match_type = excluded.match_type,
                                               action = excluded.action,
-                                              account_id = excluded.account_id""",
-        (pattern, match_type, action, account_id),
+                                              account_id = excluded.account_id,
+                                              is_zero_rated = excluded.is_zero_rated""",
+        (pattern, match_type, action, account_id, int(is_zero_rated)),
     )
     connection.commit()
     rule_id = int(
@@ -91,10 +103,19 @@ def save_supplier_rule(
             (rule_id, pattern),
         )
     else:
-        connection.execute(
-            f"UPDATE transactions SET account_id = ?, is_ignored = 0, rule_id = ? WHERE {predicate}",
-            (account_id, rule_id, pattern),
-        )
+        if is_zero_rated:
+            connection.execute(
+                f"""UPDATE transactions
+                    SET account_id = ?, is_ignored = 0, rule_id = ?,
+                        vat_rate = 0.0, vat_overridden = 1
+                    WHERE {predicate}""",
+                (account_id, rule_id, pattern),
+            )
+        else:
+            connection.execute(
+                f"UPDATE transactions SET account_id = ?, is_ignored = 0, rule_id = ? WHERE {predicate}",
+                (account_id, rule_id, pattern),
+            )
     connection.commit()
     return rule_id
 

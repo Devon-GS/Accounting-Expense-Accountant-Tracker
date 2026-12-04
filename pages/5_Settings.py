@@ -3,7 +3,14 @@ from __future__ import annotations
 import streamlit as st
 
 from app import get_connection
-from db import get_ofx_import_whitelist, get_vat_rate, save_ofx_import_whitelist, save_vat_rate
+from db import (
+    get_ofx_import_whitelist,
+    get_vat_rate,
+    get_zero_rated_accounts,
+    save_ofx_import_whitelist,
+    save_vat_rate,
+    save_zero_rated_accounts,
+)
 
 
 st.title("Settings")
@@ -31,6 +38,23 @@ with st.form("vat_settings"):
             st.error(str(exc))
         else:
             st.success(f"Saved default VAT rate: {saved_rate:g}%.")
+
+st.divider()
+st.subheader("Zero-rated / Non-VAT Accounts")
+account_names = [
+    row["name"]
+    for row in connection.execute("SELECT name FROM accounts ORDER BY display_order")
+]
+with st.form("zero_rated_accounts"):
+    zero_rated_accounts = st.multiselect(
+        "Accounts treated as zero-rated",
+        account_names,
+        default=get_zero_rated_accounts(connection),
+        help="Transactions linked to these accounts use 0% VAT in the comparison.",
+    )
+    if st.form_submit_button("Save zero-rated accounts", type="primary"):
+        saved_accounts = save_zero_rated_accounts(connection, zero_rated_accounts)
+        st.success(f"Saved {len(saved_accounts)} zero-rated account(s).")
 
 st.divider()
 st.subheader("OFX Import Settings")

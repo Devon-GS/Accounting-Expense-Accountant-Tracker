@@ -54,14 +54,16 @@ CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     category TEXT NOT NULL CHECK (category IN ('EXPENSE', 'OTHER_INCOME')),
-    display_order INTEGER NOT NULL
+    display_order INTEGER NOT NULL,
+    is_zero_rated INTEGER NOT NULL DEFAULT 0 CHECK (is_zero_rated IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS supplier_rules (
     id INTEGER PRIMARY KEY,
     pattern TEXT NOT NULL UNIQUE,
     match_type TEXT NOT NULL CHECK (match_type IN ('EXACT', 'CONTAINS')),
     action TEXT NOT NULL CHECK (action IN ('ALLOCATE', 'IGNORE')),
-    account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL
+    account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+    is_zero_rated INTEGER NOT NULL DEFAULT 0 CHECK (is_zero_rated IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS transactions (
     id INTEGER PRIMARY KEY,
@@ -72,6 +74,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     memo TEXT NOT NULL DEFAULT '',
     amount_cents INTEGER NOT NULL,
     vat_rate REAL NOT NULL DEFAULT 15.0,
+    vat_overridden INTEGER NOT NULL DEFAULT 0 CHECK (vat_overridden IN (0, 1)),
     account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
     is_ignored INTEGER NOT NULL DEFAULT 0 CHECK (is_ignored IN (0, 1)),
     rule_id INTEGER REFERENCES supplier_rules(id) ON DELETE SET NULL
@@ -107,6 +110,15 @@ def connect(path: str | Path = DB_PATH) -> sqlite3.Connection:
 def initialize_database(connection: sqlite3.Connection) -> None:
     """Create tables and seed the exact accountant account list."""
     connection.executescript(SCHEMA)
+    for table, column, definition in (
+        ("accounts", "is_zero_rated", "INTEGER NOT NULL DEFAULT 0 CHECK (is_zero_rated IN (0, 1))"),
+        ("supplier_rules", "is_zero_rated", "INTEGER NOT NULL DEFAULT 0 CHECK (is_zero_rated IN (0, 1))"),
+    ):
+        columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        if column not in columns:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    connection.execute("UPDATE supplier_rules SET is_zero_rated = 0 WHERE action = 'IGNORE'")
+
     transaction_schema = connection.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transactions'"
     ).fetchone()[0]
@@ -125,6 +137,7 @@ def initialize_database(connection: sqlite3.Connection) -> None:
                 memo TEXT NOT NULL DEFAULT '',
                 amount_cents INTEGER NOT NULL,
                 vat_rate REAL NOT NULL DEFAULT 15.0,
+                vat_overridden INTEGER NOT NULL DEFAULT 0 CHECK (vat_overridden IN (0, 1)),
                 account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                 is_ignored INTEGER NOT NULL DEFAULT 0 CHECK (is_ignored IN (0, 1)),
                 rule_id INTEGER REFERENCES supplier_rules(id) ON DELETE SET NULL
@@ -133,9 +146,9 @@ def initialize_database(connection: sqlite3.Connection) -> None:
         connection.execute(
             """INSERT INTO transactions
                (id, tx_hash, tx_date, source, raw_supplier, memo, amount_cents,
-                vat_rate, account_id, is_ignored, rule_id)
+                vat_rate, vat_overridden, account_id, is_ignored, rule_id)
                SELECT id, tx_hash, tx_date, source, raw_supplier, memo, amount_cents,
-                      15.0, account_id, is_ignored, rule_id
+                      15.0, 0, account_id, is_ignored, rule_id
                FROM transactions_legacy"""
         )
         connection.execute("DROP TABLE transactions_legacy")
@@ -148,6 +161,11 @@ def initialize_database(connection: sqlite3.Connection) -> None:
     if "vat_rate" not in transaction_columns:
         connection.execute(
             "ALTER TABLE transactions ADD COLUMN vat_rate REAL NOT NULL DEFAULT 15.0"
+        )
+    if "vat_overridden" not in transaction_columns:
+        connection.execute(
+            "ALTER TABLE transactions ADD COLUMN vat_overridden INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (vat_overridden IN (0, 1))"
         )
     connection.execute(
         "UPDATE transactions SET vat_rate = ? WHERE vat_rate IS NULL",
@@ -247,6 +265,31 @@ def save_ofx_import_whitelist(
     return cleaned_names
 
 
+def get_zero_rated_accounts(connection: sqlite3.Connection) -> list[str]:
+    """Return zero-rated account names in display order."""
+    return [
+        row["name"]
+        for row in connection.execute(
+            "SELECT name FROM accounts WHERE is_zero_rated = 1 ORDER BY display_order"
+        )
+    ]
+
+
+def save_zero_rated_accounts(
+    connection: sqlite3.Connection, account_names: list[str]
+) -> list[str]:
+    """Replace the configured zero-rated accounts and return saved names."""
+    cleaned_names = list(dict.fromkeys(name.strip() for name in account_names if name.strip()))
+    connection.execute("UPDATE accounts SET is_zero_rated = 0")
+    if cleaned_names:
+        connection.executemany(
+            "UPDATE accounts SET is_zero_rated = 1 WHERE name = ?",
+            [(name,) for name in cleaned_names],
+        )
+    connection.commit()
+    return get_zero_rated_accounts(connection)
+
+
 def insert_or_update_transaction(
     connection: sqlite3.Connection, values: Mapping[str, object]
 ) -> str:
@@ -257,29 +300,38 @@ def insert_or_update_transaction(
     """
     tx_hash = str(values["tx_hash"])
     existing = connection.execute(
-        "SELECT amount_cents, vat_rate, memo, account_id, is_ignored, rule_id FROM transactions WHERE tx_hash = ?",
+        "SELECT amount_cents, vat_rate, vat_overridden, memo, account_id, is_ignored, rule_id FROM transactions WHERE tx_hash = ?",
         (tx_hash,),
     ).fetchone()
     if existing is None:
+        values_to_insert = dict(values)
+        values_to_insert.setdefault("vat_overridden", 0)
         connection.execute(
             """INSERT INTO transactions
                (tx_hash, tx_date, source, raw_supplier, memo, amount_cents,
-                vat_rate, account_id, is_ignored, rule_id)
+                vat_rate, vat_overridden, account_id, is_ignored, rule_id)
                VALUES (:tx_hash, :tx_date, :source, :raw_supplier, :memo,
-                       :amount_cents, :vat_rate, :account_id, :is_ignored, :rule_id)""",
-            dict(values),
+                       :amount_cents, :vat_rate, :vat_overridden, :account_id, :is_ignored, :rule_id)""",
+            values_to_insert,
         )
         return "added"
+    existing_vat_overridden = bool(existing["vat_overridden"])
     changed = (
         existing["amount_cents"] != values["amount_cents"]
-        or existing["vat_rate"] != values["vat_rate"]
         or existing["memo"] != values.get("memo", "")
     )
+    if not existing_vat_overridden:
+        changed = changed or existing["vat_rate"] != values["vat_rate"]
     if not changed:
         return "skipped"
     connection.execute(
         "UPDATE transactions SET amount_cents = ?, vat_rate = ?, memo = ? WHERE tx_hash = ?",
-        (values["amount_cents"], values["vat_rate"], values.get("memo", ""), tx_hash),
+        (
+            values["amount_cents"],
+            existing["vat_rate"] if existing_vat_overridden else values["vat_rate"],
+            values.get("memo", ""),
+            tx_hash,
+        ),
     )
     return "updated"
 

@@ -21,13 +21,18 @@ if not unallocated:
 for index, supplier_row in enumerate(unallocated):
     supplier = supplier_row["raw_supplier"]
     with st.form(f"supplier_rule_{index}"):
-        left, middle, right = st.columns([2, 1, 2])
+        left, middle, right, zero = st.columns([2, 1, 2, 1])
         left.write(f"**{supplier}** ({supplier_row['count']} transactions)")
         action = middle.selectbox("Action", ["ALLOCATE", "IGNORE"], key=f"action_{index}")
         selected = right.selectbox("Main account", ["— IGNORE —", *account_options], key=f"account_{index}", disabled=action == "IGNORE")
+        is_zero_rated = zero.checkbox(
+            "Zero-rated (0% VAT)", key=f"zero_rated_{index}", disabled=action == "IGNORE"
+        )
         if st.form_submit_button("Save & Apply"):
             account_id = None if action == "IGNORE" else account_options[selected]
-            save_supplier_rule(connection, supplier, "EXACT", action, account_id)
+            save_supplier_rule(
+                connection, supplier, "EXACT", action, account_id, is_zero_rated
+            )
             summary = apply_rules(connection)
             st.session_state["rule_feedback"] = (
                 f"Saved rule. {summary.allocated} allocated and {summary.ignored} ignored."
@@ -37,16 +42,41 @@ for index, supplier_row in enumerate(unallocated):
 
 st.divider()
 st.subheader("Existing rules")
-rules = connection.execute("SELECT r.id, r.pattern, r.match_type, r.action, a.name AS account_name FROM supplier_rules r LEFT JOIN accounts a ON a.id = r.account_id ORDER BY r.pattern").fetchall()
+rules = connection.execute(
+    """SELECT r.id, r.pattern, r.match_type, r.action, r.account_id,
+              r.is_zero_rated, a.name AS account_name
+       FROM supplier_rules r
+       LEFT JOIN accounts a ON a.id = r.account_id
+       ORDER BY r.pattern"""
+).fetchall()
 for rule in rules:
-    cols = st.columns([2, 1, 1, 2, 1])
-    cols[0].write(rule["pattern"])
-    cols[1].write(rule["match_type"])
-    cols[2].write(rule["action"])
-    cols[3].write(rule["account_name"] or "—")
-    if cols[4].button("Delete", key=f"delete_rule_{rule['id']}"):
-        delete_supplier_rule(connection, rule["id"])
-        st.rerun()
+    with st.form(f"existing_rule_{rule['id']}"):
+        cols = st.columns([2, 1, 1, 2, 1, 1])
+        cols[0].write(rule["pattern"])
+        cols[1].write(rule["match_type"])
+        cols[2].write(rule["action"])
+        cols[3].write(rule["account_name"] or "—")
+        zero_rated = cols[4].checkbox(
+            "Zero-rated",
+            value=bool(rule["is_zero_rated"]),
+            disabled=rule["action"] == "IGNORE",
+            key=f"existing_zero_rated_{rule['id']}",
+        )
+        save_clicked = cols[5].form_submit_button("Save")
+        delete_clicked = cols[5].form_submit_button("Delete")
+        if save_clicked:
+            save_supplier_rule(
+                connection,
+                rule["pattern"],
+                rule["match_type"],
+                rule["action"],
+                rule["account_id"],
+                zero_rated,
+            )
+            st.rerun()
+        if delete_clicked:
+            delete_supplier_rule(connection, rule["id"])
+            st.rerun()
 if st.button("Re-run Rules"):
     summary = apply_rules(connection)
     st.success(f"Re-run complete: {summary.allocated} allocated, {summary.ignored} ignored.")

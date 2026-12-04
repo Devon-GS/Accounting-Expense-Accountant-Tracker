@@ -31,14 +31,16 @@ selected_month = st.selectbox(
 )
 mine = {}
 for row in connection.execute(
-    """SELECT a.name, t.amount_cents, t.vat_rate
+    """SELECT a.name, t.amount_cents, t.vat_rate,
+              COALESCE(a.is_zero_rated, 0) AS is_zero_rated
        FROM transactions t
        JOIN accounts a ON a.id = t.account_id
        WHERE t.is_ignored = 0 AND substr(t.tx_date, 1, 7) = ?""",
     (selected_month,),
 ):
+    effective_vat_rate = 0.0 if row["is_zero_rated"] else row["vat_rate"]
     mine[row["name"]] = mine.get(row["name"], 0) + vat_exclusive_cents(
-        row["amount_cents"], row["vat_rate"]
+        row["amount_cents"], effective_vat_rate
     )
 accountant = {
     row["name"]: row["amount_cents"]
