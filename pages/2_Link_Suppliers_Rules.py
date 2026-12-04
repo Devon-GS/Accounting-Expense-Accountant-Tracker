@@ -7,6 +7,11 @@ from rules import apply_rules, delete_supplier_rule, save_supplier_rule
 
 st.title("Link Suppliers & Rules")
 connection = get_connection()
+
+feedback = st.session_state.pop("rule_feedback", None)
+if feedback:
+    st.success(feedback)
+
 accounts = connection.execute("SELECT id, name FROM accounts ORDER BY display_order").fetchall()
 account_options = {row["name"]: row["id"] for row in accounts}
 unallocated = connection.execute("SELECT raw_supplier, COUNT(*) AS count FROM transactions WHERE account_id IS NULL AND is_ignored = 0 GROUP BY raw_supplier ORDER BY raw_supplier").fetchall()
@@ -24,7 +29,11 @@ for index, supplier_row in enumerate(unallocated):
             account_id = None if action == "IGNORE" else account_options[selected]
             save_supplier_rule(connection, supplier, "EXACT", action, account_id)
             summary = apply_rules(connection)
-            st.success(f"Saved rule. {summary.allocated} allocated and {summary.ignored} ignored.")
+            st.session_state["rule_feedback"] = (
+                f"Saved rule. {summary.allocated} allocated and {summary.ignored} ignored."
+            )
+            connection.close()
+            st.rerun()
 
 st.divider()
 st.subheader("Existing rules")
