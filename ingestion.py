@@ -15,7 +15,7 @@ from typing import BinaryIO
 
 from openpyxl import load_workbook
 
-from db import get_ofx_import_whitelist, insert_or_update_transaction
+from db import get_ofx_import_whitelist, get_vat_rate, insert_or_update_transaction
 
 
 @dataclass(frozen=True)
@@ -137,6 +137,7 @@ def import_credit_card(
 ) -> ImportSummary:
     """Import credit-card purchases from a CSV export."""
     summary = ImportSummary()
+    vat_rate = get_vat_rate(connection)
     for transaction in parse_credit_card_csv(source):
         status = insert_or_update_transaction(
             connection,
@@ -147,6 +148,7 @@ def import_credit_card(
                 "raw_supplier": transaction.raw_supplier,
                 "memo": transaction.memo,
                 "amount_cents": transaction.amount_cents,
+                "vat_rate": vat_rate,
                 "account_id": None,
                 "is_ignored": 0,
                 "rule_id": None,
@@ -161,6 +163,15 @@ def money_to_cents(value: object) -> int:
     """Convert a numeric Rand value to cents without binary floating-point math."""
     amount = Decimal(str(value).replace(",", "").strip())
     return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def vat_exclusive_cents(gross_cents: int, vat_rate: object) -> int:
+    """Convert a gross amount to VAT-exclusive cents using Decimal arithmetic."""
+    rate = Decimal(str(vat_rate))
+    if not rate.is_finite() or rate < 0:
+        raise ValueError("VAT rate must be a non-negative number")
+    net = Decimal(gross_cents) / (Decimal(1) + rate / Decimal(100))
+    return int(net.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def _normalize_ofx_transaction_name(value: object) -> str:
@@ -275,6 +286,7 @@ def import_till(
 ) -> ImportSummary:
     """Parse one sheet and upsert its transactions."""
     summary = ImportSummary()
+    vat_rate = get_vat_rate(connection)
     for transaction in parse_till_workbook(source, sheet_name):
         status = insert_or_update_transaction(
             connection,
@@ -285,6 +297,7 @@ def import_till(
                 "raw_supplier": transaction.raw_supplier,
                 "memo": transaction.memo,
                 "amount_cents": transaction.amount_cents,
+                "vat_rate": vat_rate,
                 "account_id": None,
                 "is_ignored": 0,
                 "rule_id": None,
@@ -311,6 +324,7 @@ def import_ofx(connection: sqlite3.Connection, source: str | Path | BinaryIO) ->
         source.seek(0)
     ofx = OfxParser.parse(source)
     whitelist = get_ofx_import_whitelist(connection)
+    vat_rate = get_vat_rate(connection)
     summary = ImportSummary()
     for account in ofx.accounts:
         account_key = str(getattr(account, "account_id", ""))
@@ -335,6 +349,7 @@ def import_ofx(connection: sqlite3.Connection, source: str | Path | BinaryIO) ->
                 "raw_supplier": transaction_name,
                 "memo": str(getattr(tx, "memo", "") or "").strip(),
                 "amount_cents": abs(amount_cents),
+                "vat_rate": vat_rate,
                 "account_id": None,
                 "is_ignored": 0,
                 "rule_id": None,
@@ -353,6 +368,7 @@ def add_manual_transaction(
     memo: str = "",
 ) -> str:
     """Insert a manual entry with a deterministic hash."""
+    vat_rate = get_vat_rate(connection)
     tx_hash = hashlib.sha256(
         f"MANUAL|{tx_date.isoformat()}|{supplier.strip()}|{amount_cents}|{memo.strip()}".encode()
     ).hexdigest()
@@ -365,6 +381,7 @@ def add_manual_transaction(
             "raw_supplier": supplier.strip(),
             "memo": memo.strip(),
             "amount_cents": amount_cents,
+            "vat_rate": vat_rate,
             "account_id": None,
             "is_ignored": 0,
             "rule_id": None,

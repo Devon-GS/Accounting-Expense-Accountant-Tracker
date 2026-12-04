@@ -8,10 +8,12 @@ focused on presentation.
 from __future__ import annotations
 
 import sqlite3
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Mapping
 
 DB_PATH = Path(__file__).with_name("accounting.db")
+DEFAULT_VAT_RATE = 15.0
 
 EXPENSE_ACCOUNTS = [
     "Accounting fees",
@@ -69,6 +71,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     raw_supplier TEXT NOT NULL,
     memo TEXT NOT NULL DEFAULT '',
     amount_cents INTEGER NOT NULL,
+    vat_rate REAL NOT NULL DEFAULT 15.0,
     account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
     is_ignored INTEGER NOT NULL DEFAULT 0 CHECK (is_ignored IN (0, 1)),
     rule_id INTEGER REFERENCES supplier_rules(id) ON DELETE SET NULL
@@ -83,6 +86,10 @@ CREATE TABLE IF NOT EXISTS accountant_figures (
 CREATE TABLE IF NOT EXISTS ofx_import_whitelist (
     id INTEGER PRIMARY KEY,
     transaction_name TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(tx_date);
 CREATE INDEX IF NOT EXISTS idx_transactions_account ON transactions(account_id);
@@ -117,6 +124,7 @@ def initialize_database(connection: sqlite3.Connection) -> None:
                 raw_supplier TEXT NOT NULL,
                 memo TEXT NOT NULL DEFAULT '',
                 amount_cents INTEGER NOT NULL,
+                vat_rate REAL NOT NULL DEFAULT 15.0,
                 account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                 is_ignored INTEGER NOT NULL DEFAULT 0 CHECK (is_ignored IN (0, 1)),
                 rule_id INTEGER REFERENCES supplier_rules(id) ON DELETE SET NULL
@@ -125,15 +133,31 @@ def initialize_database(connection: sqlite3.Connection) -> None:
         connection.execute(
             """INSERT INTO transactions
                (id, tx_hash, tx_date, source, raw_supplier, memo, amount_cents,
-                account_id, is_ignored, rule_id)
+                vat_rate, account_id, is_ignored, rule_id)
                SELECT id, tx_hash, tx_date, source, raw_supplier, memo, amount_cents,
-                      account_id, is_ignored, rule_id
+                      15.0, account_id, is_ignored, rule_id
                FROM transactions_legacy"""
         )
         connection.execute("DROP TABLE transactions_legacy")
         connection.execute("CREATE INDEX idx_transactions_date ON transactions(tx_date)")
         connection.execute("CREATE INDEX idx_transactions_account ON transactions(account_id)")
         connection.execute("PRAGMA foreign_keys = ON")
+    transaction_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(transactions)")
+    }
+    if "vat_rate" not in transaction_columns:
+        connection.execute(
+            "ALTER TABLE transactions ADD COLUMN vat_rate REAL NOT NULL DEFAULT 15.0"
+        )
+    connection.execute(
+        "UPDATE transactions SET vat_rate = ? WHERE vat_rate IS NULL",
+        (DEFAULT_VAT_RATE,),
+    )
+    connection.execute(
+        "INSERT INTO app_settings(key, value) VALUES ('vat_rate', ?) "
+        "ON CONFLICT(key) DO NOTHING",
+        (DEFAULT_VAT_RATE,),
+    )
     rows = [(name, "EXPENSE", index) for index, name in enumerate(EXPENSE_ACCOUNTS)]
     offset = len(rows)
     rows.extend(
@@ -148,6 +172,32 @@ def initialize_database(connection: sqlite3.Connection) -> None:
         rows,
     )
     connection.commit()
+
+
+def get_vat_rate(connection: sqlite3.Connection) -> float:
+    """Return the configured default VAT rate as a non-negative percentage."""
+    row = connection.execute(
+        "SELECT value FROM app_settings WHERE key = 'vat_rate'"
+    ).fetchone()
+    return float(row[0]) if row is not None else DEFAULT_VAT_RATE
+
+
+def save_vat_rate(connection: sqlite3.Connection, vat_rate: object) -> float:
+    """Validate and persist the default VAT rate as a decimal percentage."""
+    try:
+        value = Decimal(str(vat_rate))
+    except (InvalidOperation, ValueError):
+        raise ValueError("VAT rate must be a non-negative number") from None
+    if not value.is_finite() or value < 0:
+        raise ValueError("VAT rate must be a non-negative number")
+    rate = float(value)
+    connection.execute(
+        "INSERT INTO app_settings(key, value) VALUES ('vat_rate', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (rate,),
+    )
+    connection.commit()
+    return rate
 
 
 def open_database(path: str | Path = DB_PATH) -> sqlite3.Connection:
@@ -207,28 +257,29 @@ def insert_or_update_transaction(
     """
     tx_hash = str(values["tx_hash"])
     existing = connection.execute(
-        "SELECT amount_cents, memo, account_id, is_ignored, rule_id FROM transactions WHERE tx_hash = ?",
+        "SELECT amount_cents, vat_rate, memo, account_id, is_ignored, rule_id FROM transactions WHERE tx_hash = ?",
         (tx_hash,),
     ).fetchone()
     if existing is None:
         connection.execute(
             """INSERT INTO transactions
                (tx_hash, tx_date, source, raw_supplier, memo, amount_cents,
-                account_id, is_ignored, rule_id)
+                vat_rate, account_id, is_ignored, rule_id)
                VALUES (:tx_hash, :tx_date, :source, :raw_supplier, :memo,
-                       :amount_cents, :account_id, :is_ignored, :rule_id)""",
+                       :amount_cents, :vat_rate, :account_id, :is_ignored, :rule_id)""",
             dict(values),
         )
         return "added"
     changed = (
         existing["amount_cents"] != values["amount_cents"]
+        or existing["vat_rate"] != values["vat_rate"]
         or existing["memo"] != values.get("memo", "")
     )
     if not changed:
         return "skipped"
     connection.execute(
-        "UPDATE transactions SET amount_cents = ?, memo = ? WHERE tx_hash = ?",
-        (values["amount_cents"], values.get("memo", ""), tx_hash),
+        "UPDATE transactions SET amount_cents = ?, vat_rate = ?, memo = ? WHERE tx_hash = ?",
+        (values["amount_cents"], values["vat_rate"], values.get("memo", ""), tx_hash),
     )
     return "updated"
 

@@ -3,13 +3,36 @@ from __future__ import annotations
 import streamlit as st
 
 from app import get_connection
-from db import get_ofx_import_whitelist, save_ofx_import_whitelist
+from db import get_ofx_import_whitelist, get_vat_rate, save_ofx_import_whitelist, save_vat_rate
 
 
 st.title("Settings")
 st.caption("Configure which bank transactions are allowed into the expense ledger.")
 
 connection = get_connection()
+st.subheader("VAT Settings")
+st.write(
+    "New Till, bank, credit-card, and manual transactions are treated as "
+    "VAT-inclusive. The rate is stored on each transaction when it is created."
+)
+with st.form("vat_settings"):
+    vat_rate = st.number_input(
+        "Default VAT percentage",
+        min_value=0.0,
+        value=get_vat_rate(connection),
+        step=0.1,
+        format="%.2f",
+        help="Use 15% for the current standard VAT rate. Rates may include decimals.",
+    )
+    if st.form_submit_button("Save VAT settings", type="primary"):
+        try:
+            saved_rate = save_vat_rate(connection, vat_rate)
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.success(f"Saved default VAT rate: {saved_rate:g}%.")
+
+st.divider()
 st.subheader("OFX Import Settings")
 st.write(
     "Add one merchant/payee prefix per line. OFX imports match the complete "
