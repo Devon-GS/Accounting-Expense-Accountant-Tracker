@@ -6,6 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from app import format_rand, get_connection
+from exports import build_comparison_excel, build_comparison_pdf
 from ingestion import vat_exclusive_cents
 
 st.title("Accountant Comparison")
@@ -53,10 +54,28 @@ accountant = {
     )
 }
 records = []
+export_rows = []
 for account in connection.execute("SELECT name FROM accounts ORDER BY display_order"):
     my = mine.get(account["name"], 0)
     theirs = accountant.get(account["name"], 0)
-    records.append({"Account": account["name"], "My Total": format_rand(my), "Accountant Total": format_rand(theirs), "Variance": format_rand(my - theirs), "_variance": my - theirs})
+    variance = my - theirs
+    export_rows.append(
+        {
+            "account": account["name"],
+            "my_total_cents": my,
+            "accountant_total_cents": theirs,
+            "variance_cents": variance,
+        }
+    )
+    records.append(
+        {
+            "Account": account["name"],
+            "My Total": format_rand(my),
+            "Accountant Total": format_rand(theirs),
+            "Variance": format_rand(variance),
+            "_variance": variance,
+        }
+    )
 frame = pd.DataFrame(records)
 st.dataframe(
     frame.drop(columns=["_variance"]),
@@ -65,4 +84,22 @@ st.dataframe(
     alt="Comparison of VAT-exclusive personal totals and accountant totals by account",
 )
 st.caption(f"{sum(1 for record in records if record['_variance'] != 0)} non-zero variances shown above.")
+month_label = date.fromisoformat(f"{selected_month}-01").strftime("%B %Y")
+excel_bytes = build_comparison_excel(month_label, export_rows)
+pdf_bytes = build_comparison_pdf(month_label, export_rows)
+download_columns = st.columns(2)
+download_columns[0].download_button(
+    "Download Excel (.xlsx)",
+    data=excel_bytes,
+    file_name=f"accountant_comparison_{selected_month}.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    width="stretch",
+)
+download_columns[1].download_button(
+    "Download PDF (.pdf)",
+    data=pdf_bytes,
+    file_name=f"accountant_comparison_{selected_month}.pdf",
+    mime="application/pdf",
+    width="stretch",
+)
 connection.close()
