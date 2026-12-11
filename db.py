@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS accountant_figures (
     amount_cents INTEGER NOT NULL,
     UNIQUE(account_id, month)
 );
-CREATE TABLE IF NOT EXISTS ofx_import_whitelist (
+CREATE TABLE IF NOT EXISTS ofx_import_blacklist (
     id INTEGER PRIMARY KEY,
     transaction_name TEXT NOT NULL UNIQUE COLLATE NOCASE
 );
@@ -109,6 +109,9 @@ def connect(path: str | Path = DB_PATH) -> sqlite3.Connection:
 
 def initialize_database(connection: sqlite3.Connection) -> None:
     """Create tables and seed the exact accountant account list."""
+    # Whitelist entries represented allowed payees, so never migrate them into
+    # the blacklist. Retire the legacy table before creating the new empty one.
+    connection.execute("DROP TABLE IF EXISTS ofx_import_whitelist")
     connection.executescript(SCHEMA)
     for table, column, definition in (
         ("accounts", "is_zero_rated", "INTEGER NOT NULL DEFAULT 0 CHECK (is_zero_rated IN (0, 1))"),
@@ -232,20 +235,20 @@ def account_map(connection: sqlite3.Connection) -> dict[str, int]:
     }
 
 
-def get_ofx_import_whitelist(connection: sqlite3.Connection) -> list[str]:
-    """Return configured OFX transaction names in display order."""
+def get_ofx_import_blacklist(connection: sqlite3.Connection) -> list[str]:
+    """Return configured OFX blacklist names in display order."""
     return [
         row["transaction_name"]
         for row in connection.execute(
-            "SELECT transaction_name FROM ofx_import_whitelist ORDER BY transaction_name COLLATE NOCASE"
+            "SELECT transaction_name FROM ofx_import_blacklist ORDER BY transaction_name COLLATE NOCASE"
         )
     ]
 
 
-def save_ofx_import_whitelist(
+def save_ofx_import_blacklist(
     connection: sqlite3.Connection, transaction_names: list[str]
 ) -> list[str]:
-    """Replace the OFX whitelist with cleaned, case-insensitively unique names."""
+    """Replace the OFX blacklist with cleaned, case-insensitively unique names."""
     cleaned_names: list[str] = []
     seen: set[str] = set()
     for name in transaction_names:
@@ -256,9 +259,9 @@ def save_ofx_import_whitelist(
         seen.add(key)
         cleaned_names.append(cleaned)
 
-    connection.execute("DELETE FROM ofx_import_whitelist")
+    connection.execute("DELETE FROM ofx_import_blacklist")
     connection.executemany(
-        "INSERT INTO ofx_import_whitelist(transaction_name) VALUES (?)",
+        "INSERT INTO ofx_import_blacklist(transaction_name) VALUES (?)",
         [(name,) for name in cleaned_names],
     )
     connection.commit()

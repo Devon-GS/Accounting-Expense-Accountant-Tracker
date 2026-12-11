@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from openpyxl import Workbook
 
-from db import open_database, save_ofx_import_whitelist
+from db import get_ofx_import_blacklist, open_database, save_ofx_import_blacklist
 from ingestion import (
     accountant_workbook_options,
     import_accountant_workbook,
@@ -111,7 +111,7 @@ class OfxImportTests(unittest.TestCase):
             "MTN SP",
         )
 
-    def test_import_ofx_only_imports_debits_as_positive_expenses(self):
+    def test_empty_blacklist_imports_all_ofx_debits_but_not_credits(self):
         transactions = [
             SimpleNamespace(
                 id="expense-1",
@@ -152,19 +152,64 @@ class OfxImportTests(unittest.TestCase):
         )
         connection = open_database(":memory:")
         try:
-            save_ofx_import_whitelist(connection, ["Coffee Shop"])
+            with patch("ofxparse.OfxParser.parse", return_value=parsed_ofx):
+                summary = import_ofx(connection, BytesIO(b"not parsed in this test"))
+
+            self.assertEqual(summary.added, 2)
+            rows = connection.execute(
+                "SELECT tx_date, raw_supplier, amount_cents FROM transactions ORDER BY tx_date"
+            ).fetchall()
+            self.assertEqual(
+                [(row["tx_date"], row["raw_supplier"], row["amount_cents"]) for row in rows],
+                [
+                    ("2026-10-01", "Coffee Shop", 12345),
+                    ("2026-10-02", "Unlisted Supplier", 5000),
+                ],
+            )
+        finally:
+            connection.close()
+
+    def test_blacklist_excludes_exact_and_prefix_matches(self):
+        transactions = [
+            SimpleNamespace(
+                id="blocked-exact",
+                date=date(2026, 10, 1),
+                amount=Decimal("-10.00"),
+                payee="PHOENIX",
+                memo="",
+            ),
+            SimpleNamespace(
+                id="blocked-prefix",
+                date=date(2026, 10, 2),
+                amount=Decimal("-20.00"),
+                payee="TDUPLESSIS_332759866_TDUPLESSI",
+                memo="",
+            ),
+            SimpleNamespace(
+                id="allowed",
+                date=date(2026, 10, 3),
+                amount=Decimal("-30.00"),
+                payee="Other Merchant_9988",
+                memo="",
+            ),
+        ]
+        parsed_ofx = SimpleNamespace(
+            accounts=[
+                SimpleNamespace(
+                    account_id="1234",
+                    statement=SimpleNamespace(transactions=transactions),
+                )
+            ]
+        )
+        connection = open_database(":memory:")
+        try:
+            save_ofx_import_blacklist(connection, ["PHOENIX", "TDUPLESSIS"])
             with patch("ofxparse.OfxParser.parse", return_value=parsed_ofx):
                 summary = import_ofx(connection, BytesIO(b"not parsed in this test"))
 
             self.assertEqual(summary.added, 1)
-            self.assertEqual(summary.processed, 1)
-            row = connection.execute(
-                "SELECT tx_date, raw_supplier, amount_cents FROM transactions"
-            ).fetchone()
-            self.assertEqual(
-                (row["tx_date"], row["raw_supplier"], row["amount_cents"]),
-                ("2026-10-01", "Coffee Shop", 12345),
-            )
+            row = connection.execute("SELECT raw_supplier FROM transactions").fetchone()
+            self.assertEqual(row["raw_supplier"], "Other Merchant_9988")
         finally:
             connection.close()
 

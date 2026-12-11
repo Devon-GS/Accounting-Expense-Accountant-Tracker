@@ -4,17 +4,17 @@ import streamlit as st
 
 from app import get_connection
 from db import (
-    get_ofx_import_whitelist,
+    get_ofx_import_blacklist,
     get_vat_rate,
     get_zero_rated_accounts,
-    save_ofx_import_whitelist,
+    save_ofx_import_blacklist,
     save_vat_rate,
     save_zero_rated_accounts,
 )
 
 
 st.title("Settings")
-st.caption("Configure which bank transactions are allowed into the expense ledger.")
+st.caption("Configure which bank transactions are excluded from the expense ledger.")
 
 connection = get_connection()
 st.subheader("VAT Settings")
@@ -61,31 +61,31 @@ st.subheader("OFX Import Settings")
 st.write(
     "Add one merchant/payee prefix per line. OFX imports match the complete "
     "name or the leading words of the transaction payee/name, ignoring case "
-    "and repeated spaces. For example, PHOENIX matches PHOENIX X261002349 "
-    "RF1UZAK2. If the list is empty, no OFX transactions will be imported."
+    "and repeated spaces. For example, PHOENIX excludes PHOENIX X261002349 "
+    "RF1UZAK2. If the list is empty, all OFX debit transactions will be imported."
 )
 
-current_names = get_ofx_import_whitelist(connection)
-with st.form("ofx_import_settings"):
-    whitelist_text = st.text_area(
-        "Allowed OFX transaction names",
+current_names = get_ofx_import_blacklist(connection)
+with st.form("ofx_import_blacklist_settings"):
+    blacklist_text = st.text_area(
+        "Blocked OFX transaction names or prefixes",
         value="\n".join(current_names),
         height=180,
-        help="Use one merchant/payee prefix per line, such as Woolworths, Checkers, or Shell.",
+        help="Use one merchant/payee prefix per line. Matching OFX debit transactions will be skipped.",
     )
     if st.form_submit_button("Save OFX import settings", type="primary"):
-        saved_names = save_ofx_import_whitelist(connection, whitelist_text.splitlines())
+        saved_names = save_ofx_import_blacklist(connection, blacklist_text.splitlines())
         current_names = saved_names
-        st.success(f"Saved {len(saved_names)} OFX transaction name(s) to the whitelist.")
+        st.success(f"Saved {len(saved_names)} OFX transaction name(s) to the blacklist.")
 
 if current_names:
-    st.subheader("Current whitelist")
+    st.subheader("Current blacklist")
     st.dataframe(
         {"Transaction name": current_names},
         hide_index=True,
         width="stretch",
     )
 else:
-    st.info("The OFX whitelist is empty. Add transaction names above before importing a bank statement.")
+    st.info("The OFX blacklist is empty. All OFX debit transactions will be imported.")
 
 connection.close()

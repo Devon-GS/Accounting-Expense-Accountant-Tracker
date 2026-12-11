@@ -100,9 +100,9 @@ class VatSettingsTests(unittest.TestCase):
         connection = open_database(":memory:")
         try:
             save_vat_rate(connection, 14.25)
-            from db import save_ofx_import_whitelist
+            from db import save_ofx_import_blacklist
 
-            save_ofx_import_whitelist(connection, ["Coffee Shop"])
+            save_ofx_import_blacklist(connection, [])
             with patch("ofxparse.OfxParser.parse", return_value=parsed_ofx):
                 import_ofx(connection, BytesIO(b"not parsed in this test"))
             row = connection.execute("SELECT vat_rate FROM transactions").fetchone()

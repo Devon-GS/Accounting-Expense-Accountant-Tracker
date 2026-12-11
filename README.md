@@ -23,7 +23,7 @@
 
 ### 📥 Multi-Source Ingestion (`ingestion.py`)
 * **Till Matrix Workbooks (`.xlsx`)**: Reads daily supplier expense matrices via `openpyxl` (`data_only=True`), extracting month/year headers (`A2`), day columns (Row 4), and supplier rows up to `SUB TOTAL`.
-* **Bank Statements (`.ofx`)**: Parses bank debits via `ofxparse` with FITID-based deduplication and a configurable **case-insensitive OFX whitelist** supporting exact and delimiter-bounded prefix matching (e.g., `MTN SP` takes precedence over `MTN`).
+* **Bank Statements (`.ofx`)**: Parses bank debits via `ofxparse` with FITID-based deduplication and a configurable **case-insensitive OFX blacklist** supporting exact and delimiter-bounded prefix matching (e.g., `MTN SP` takes precedence over `MTN`).
 * **Credit-Card Exports (`.csv`)**: Parses purchase timestamps, descriptions, reference numbers, and addendum memos while normalizing parenthesized/signed amounts.
 * **Manual Entries**: Supports ad-hoc manual transactions with deterministic SHA-256 hashing.
 * **Management Account Workbooks (`.xlsx`)**: Discovers month columns dynamically and imports accountant figures per account into `accountant_figures` for variance comparison.
@@ -51,7 +51,7 @@
   ┌──────────────────┐   ┌──────────────────┐   ┌──────────────────┐   ┌──────────────────┐
   │  Till (.xlsx)    │   │   OFX (.ofx)     │   │ Credit Card (.csv│   │  Manual Entry    │
   └────────┬─────────┘   └────────┬─────────┘   └────────┬─────────┘   └────────┬─────────┘
-           │                      │  (Whitelist + FITID) │                      │
+           │                      │  (Blacklist + FITID) │                      │
            └──────────────────────┴──────────┬───────────┴──────────────────────┘
                                              ▼
                                 SHA-256 Deduplication & Upsert
@@ -79,7 +79,7 @@
 | File | Responsibility |
 | :--- | :--- |
 | **`app.py`** | Streamlit entry point, `format_rand()` helper, database connection helper, and live overview metrics (`Transactions`, `Unallocated`, `Rules`). |
-| **`db.py`** | SQLite schema definitions, automatic legacy schema migrations, account seeding, VAT & OFX whitelist settings, and classification-safe transaction upserts. |
+| **`db.py`** | SQLite schema definitions, automatic legacy schema migrations, account seeding, VAT & OFX blacklist settings, and classification-safe transaction upserts. |
 | **`ingestion.py`** | Parsers and importers for Till `.xlsx`, OFX, credit-card `.csv`, manual entries, and accountant management-account `.xlsx` sheets, plus `Decimal` currency/VAT helpers. |
 | **`rules.py`** | Deterministic `EXACT` / `CONTAINS` rule engine (`apply_rules`, `save_supplier_rule`, `delete_supplier_rule`). |
 | **`exports.py`** | In-memory generators (`build_comparison_excel`, `build_comparison_pdf`) for formatted accountant variance reports. |
@@ -94,7 +94,7 @@
 | `transactions` | Deduplicated ledger entries (`tx_hash`, `source` in `TILL \| OFX \| CREDIT_CARD \| MANUAL`, `amount_cents`, `vat_rate`, `vat_overridden`, `account_id`, `is_ignored`, `rule_id`). |
 | `supplier_rules` | Reusable `EXACT` / `CONTAINS` rules with `ALLOCATE` / `IGNORE` actions and optional zero-rated VAT flags. |
 | `accountant_figures` | Monthly management-account benchmarks (`account_id`, `month`, `amount_cents`) for variance calculation. |
-| `ofx_import_whitelist` | Case-insensitive allowed transaction prefixes/names for OFX debit filtering. |
+| `ofx_import_blacklist` | Case-insensitive blocked transaction prefixes/names for OFX debit filtering. |
 | `app_settings` | Persisted application settings (default `vat_rate`). |
 
 ---

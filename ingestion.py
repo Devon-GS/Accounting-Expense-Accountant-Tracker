@@ -15,7 +15,7 @@ from typing import BinaryIO
 
 from openpyxl import load_workbook
 
-from db import get_ofx_import_whitelist, get_vat_rate, insert_or_update_transaction
+from db import get_ofx_import_blacklist, get_vat_rate, insert_or_update_transaction
 
 
 @dataclass(frozen=True)
@@ -182,9 +182,9 @@ def _normalize_ofx_transaction_name(value: object) -> str:
 def match_ofx_transaction_name(
     transaction_name: object, configured_names: list[str]
 ) -> str | None:
-    """Return the most specific whitelist name matching an OFX description.
+    """Return the most specific blacklist name matching an OFX description.
 
-    Whitelist entries match either the complete normalized description or its
+    Blacklist entries match either the complete normalized description or its
     leading words. Prefix matching requires a delimiter boundary, so ``MTN``
     does not match ``MTNMobile`` but does match ``MTN SP`` or ``MTN_SP``.
     Whitespace, ``_``, ``-`` and ``/`` are accepted delimiters. When more than
@@ -323,7 +323,7 @@ def import_ofx(connection: sqlite3.Connection, source: str | Path | BinaryIO) ->
     if hasattr(source, "seek"):
         source.seek(0)
     ofx = OfxParser.parse(source)
-    whitelist = get_ofx_import_whitelist(connection)
+    blacklist = get_ofx_import_blacklist(connection)
     vat_rate = get_vat_rate(connection)
     summary = ImportSummary()
     for account in ofx.accounts:
@@ -338,7 +338,7 @@ def import_ofx(connection: sqlite3.Connection, source: str | Path | BinaryIO) ->
             transaction_name = str(
                 getattr(tx, "payee", "") or getattr(tx, "name", "") or ""
             ).strip()
-            if match_ofx_transaction_name(transaction_name, whitelist) is None:
+            if match_ofx_transaction_name(transaction_name, blacklist) is not None:
                 continue
             tx_hash = hashlib.sha256(f"OFX|{account_key}|{fitid}".encode()).hexdigest()
             tx_date = tx.date.date() if hasattr(tx.date, "date") else tx.date
