@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 import streamlit as st
 
 from app import get_connection
@@ -18,17 +20,33 @@ unallocated = connection.execute("SELECT raw_supplier, COUNT(*) AS count FROM tr
 st.subheader("Unallocated suppliers")
 if not unallocated:
     st.success("Everything is currently allocated or ignored.")
-for index, supplier_row in enumerate(unallocated):
+for supplier_row in unallocated:
     supplier = supplier_row["raw_supplier"]
-    with st.form(f"supplier_rule_{index}"):
+    supplier_key = hashlib.sha256(supplier.encode("utf-8")).hexdigest()[:12]
+    form_key = f"supplier_rule_{supplier_key}"
+    action_key = f"action_{supplier_key}"
+    account_key = f"account_{supplier_key}"
+    zero_rated_key = f"zero_rated_{supplier_key}"
+    save_key = f"save_supplier_{supplier_key}"
+    with st.form(form_key):
         left, middle, right, zero = st.columns([2, 1, 2, 1])
         left.write(f"**{supplier}** ({supplier_row['count']} transactions)")
-        action = middle.selectbox("Action", ["ALLOCATE", "IGNORE"], key=f"action_{index}")
-        selected = right.selectbox("Main account", ["— IGNORE —", *account_options], key=f"account_{index}", disabled=action == "IGNORE")
-        is_zero_rated = zero.checkbox(
-            "Zero-rated (0% VAT)", key=f"zero_rated_{index}", disabled=action == "IGNORE"
+        action = middle.selectbox(
+            "Action", ["ALLOCATE", "IGNORE"], key=action_key
         )
-        if st.form_submit_button("Save & Apply"):
+        selected = right.selectbox(
+            "Main account",
+            ["— IGNORE —", *account_options],
+            key=account_key,
+            disabled=action == "IGNORE",
+        )
+        is_zero_rated = zero.checkbox(
+            "Zero-rated (0% VAT)", key=zero_rated_key, disabled=action == "IGNORE"
+        )
+        if st.form_submit_button("Save & Apply", key=save_key):
+            if action == "ALLOCATE" and selected == "— IGNORE —":
+                st.error("Select a main account before allocating this supplier.")
+                continue
             account_id = None if action == "IGNORE" else account_options[selected]
             save_supplier_rule(
                 connection, supplier, "EXACT", action, account_id, is_zero_rated
@@ -37,6 +55,8 @@ for index, supplier_row in enumerate(unallocated):
             st.session_state["rule_feedback"] = (
                 f"Saved rule. {summary.allocated} allocated and {summary.ignored} ignored."
             )
+            for widget_key in (action_key, account_key, zero_rated_key, save_key):
+                st.session_state.pop(widget_key, None)
             connection.close()
             st.rerun()
 
